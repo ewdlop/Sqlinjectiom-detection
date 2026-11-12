@@ -1,4 +1,4 @@
-import { analyzeCode, type Finding, type ScanOptions, type Severity } from './scanner';
+import { analyzeCode, parseSourceAst, type AstAnalysis, type AstNode, type Finding, type ScanOptions, type Severity } from './scanner';
 import './style.css';
 
 const app = document.querySelector<HTMLDivElement>('#app');
@@ -53,7 +53,7 @@ app.innerHTML = `
         </article>
 
         <aside class="panel findings-panel" aria-live="polite">
-          <div class="panel-head findings-head"><div class="panel-title"><span class="step-number">02</span><div><h2>檢查結果</h2><p id="result-subtitle">等待程式碼分析</p></div></div><button class="icon-button" id="export-btn" type="button" title="複製檢查摘要" aria-label="複製檢查摘要" disabled>↗</button></div>
+          <div class="panel-head findings-head"><div class="panel-title"><span class="step-number">02</span><div><h2>程式分析</h2><p id="result-subtitle">等待程式碼分析</p></div></div><div class="panel-actions"><div class="view-tabs" role="tablist" aria-label="分析檢視"><button class="view-tab active" id="findings-tab" type="button" role="tab" aria-selected="true">風險</button><button class="view-tab" id="ast-tab" type="button" role="tab" aria-selected="false">AST 樹</button></div><button class="icon-button" id="export-btn" type="button" title="複製檢查摘要" aria-label="複製檢查摘要" disabled>↗</button></div></div>
           <div id="results" class="results-body"><div class="empty-state"><div class="empty-art"><span class="empty-ring ring-a"></span><span class="empty-ring ring-b"></span><span class="empty-shield"><svg viewBox="0 0 48 48" fill="none"><path d="M24 6 38 11v10c0 9-6 15-14 19C16 36 10 30 10 21V11l14-5Z" stroke="currentColor" stroke-width="1.5"/><path d="M19 24.5 22.5 28l7-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><b>準備好開始檢查</b><p>貼上你的程式碼，SQLPuff 會在此整理可疑風險與修正方向。</p><span class="empty-caption">NO CODE LEAVES YOUR BROWSER</span></div></div>
         </aside>
       </section>
@@ -84,6 +84,9 @@ const lineCount = document.querySelector<HTMLSpanElement>('#line-count')!;
 const toast = document.querySelector<HTMLDivElement>('#toast')!;
 let findings: Finding[] = [];
 let activeFilter: 'all' | Severity = 'all';
+let activeView: 'findings' | 'ast' = 'findings';
+let astAnalysis: AstAnalysis | null = null;
+let astRequestId = 0;
 let toastTimer = 0;
 
 function escapeHtml(value: string): string {
@@ -113,13 +116,61 @@ function severityLabel(severity: Severity): string {
   return ({ critical: '嚴重', high: '高', medium: '中', low: '低' })[severity];
 }
 
+function renderAstNode(node: AstNode, depth = 0): string {
+  const heading = `<span class="ast-type">${escapeHtml(node.type)}</span><span class="ast-preview">${escapeHtml(node.preview || '(無文字片段)')}</span>`;
+  const location = node.line !== undefined && node.column !== undefined ? `<button class="ast-jump" type="button" data-ast-line="${node.line}">L${node.line}:C${node.column} ↗</button>` : '';
+  if (!node.children.length) return `<div class="ast-leaf">${heading}${location}</div>`;
+  return `<details class="ast-node" ${depth < 1 ? 'open' : ''}><summary>${heading}<span class="ast-child-count">${node.children.length}</span></summary><div class="ast-node-body">${location}<div class="ast-children">${node.children.map((child) => renderAstNode(child, depth + 1)).join('')}</div></div></details>`;
+}
+
+async function renderAstView(): Promise<void> {
+  if (!textarea.value.trim()) {
+    results.innerHTML = '<div class="ast-state"><span class="ast-state-mark">AST</span><b>尚無程式碼可解析</b><p>貼上 JavaScript 或 SQL 程式碼後切換至 AST 樹，即可查看語法節點。</p></div>';
+    return;
+  }
+  let analysis = astAnalysis;
+  if (!analysis) {
+    const requestId = ++astRequestId;
+    const source = textarea.value;
+    const language = languageSelect.value;
+    const dialect = dialectSelect.value;
+    results.innerHTML = '<div class="ast-state"><span class="ast-state-mark">AST</span><b>正在建立語法樹</b><p>解析器於本機載入中，程式碼不會上傳。</p></div>';
+    analysis = await parseSourceAst(source, language, dialect);
+    if (requestId !== astRequestId || activeView !== 'ast' || source !== textarea.value || language !== languageSelect.value || dialect !== dialectSelect.value) return;
+    astAnalysis = analysis;
+  }
+  if (analysis.status === 'unsupported') {
+    results.innerHTML = `<div class="ast-state"><span class="ast-state-mark">AST</span><b>此語言尚未提供 AST 解析</b><p>${escapeHtml(analysis.message)}</p></div>`;
+    return;
+  }
+  if (analysis.status === 'error') {
+    const where = analysis.line ? `第 ${analysis.line} 行${analysis.column ? `、第 ${analysis.column} 欄` : ''}` : '';
+    results.innerHTML = `<div class="ast-state ast-error"><span class="ast-state-mark">!</span><b>${escapeHtml(languageSelect.value)} 語法解析失敗</b><p>${escapeHtml(analysis.message)} ${where}</p><small>請確認程式碼符合所選語言與方言；語法樹解析與安全規則掃描相互獨立。</small></div>`;
+    return;
+  }
+
+  const astTitle = languageSelect.value === 'SQL' ? `SQL AST · ${dialectSelect.value}` : 'JavaScript AST · Acorn';
+  results.innerHTML = `<div class="ast-toolbar"><div><b>${escapeHtml(astTitle)}</b><span>本機解析 · 不上傳程式碼</span></div><span class="ast-count">${analysis.nodeCount} 節點</span></div>${analysis.truncated ? '<div class="ast-truncated">程式碼較大，樹已限制顯示部分節點。</div>' : ''}<div class="ast-tree">${renderAstNode(analysis.root)}</div><div class="result-footnote"><span>ⓘ</span> AST 描述語法結構，不代表程式碼安全；有來源位置的節點可跳回編輯器。</div>`;
+  results.querySelectorAll<HTMLButtonElement>('[data-ast-line]').forEach((button) => button.addEventListener('click', () => jumpToLine(Number(button.dataset.astLine))));
+}
+
 function renderResults(): void {
+  if (activeView !== 'ast') astRequestId++;
   const counts = { critical: 0, high: 0, medium: 0, low: 0 };
   findings.forEach((finding) => counts[finding.severity]++);
   const subtitle = document.querySelector<HTMLParagraphElement>('#result-subtitle')!;
-  subtitle.textContent = findings.length ? `找到 ${findings.length} 個值得檢視的項目` : '規則檢查完成';
+  subtitle.textContent = activeView === 'ast' ? `${languageSelect.value} AST 語法樹` : findings.length ? `找到 ${findings.length} 個值得檢視的項目` : '規則檢查完成';
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.setAttribute('aria-selected', String(activeView === 'findings'));
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.classList.toggle('active', activeView === 'findings');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.setAttribute('aria-selected', String(activeView === 'ast'));
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.classList.toggle('active', activeView === 'ast');
   exportButton.disabled = findings.length === 0;
   updateEditor();
+
+  if (activeView === 'ast') {
+    void renderAstView();
+    return;
+  }
 
   if (!findings.length) {
     results.innerHTML = `<div class="clean-state"><div class="clean-mark"><svg viewBox="0 0 48 48" fill="none"><path d="M24 6 38 11v10c0 9-6 15-14 19C16 36 10 30 10 21V11l14-5Z" stroke="currentColor" stroke-width="1.5"/><path d="M19 24.5 22.5 28l7-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></div><b>目前沒有符合規則的發現</b><p>這不代表程式碼已被證明安全。啟發式規則可能漏掉複雜資料流、執行期行為或其他弱點。</p><span>仍建議進行人工審查與測試</span></div>`;
@@ -189,36 +240,74 @@ function doScan(): void {
     return;
   }
   findings = analyzeCode(textarea.value, options());
+  astAnalysis = null;
   activeFilter = 'all';
+  activeView = 'findings';
   document.querySelector('#results')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   renderResults();
 }
 
 textarea.addEventListener('input', () => {
   findings = [];
+  astAnalysis = null;
+  astRequestId++;
+  activeView = 'findings';
   document.querySelector<HTMLParagraphElement>('#result-subtitle')!.textContent = '程式碼已變更，請重新執行檢查';
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.setAttribute('aria-selected', 'true');
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.classList.add('active');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.setAttribute('aria-selected', 'false');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.classList.remove('active');
   results.innerHTML = '<div class="stale-state"><span>↻</span><p>程式碼已更新。重新執行檢查以取得最新結果。</p></div>';
   exportButton.disabled = true;
   updateEditor();
 });
 textarea.addEventListener('scroll', updateEditor);
-languageSelect.addEventListener('change', updateFileExtension);
+languageSelect.addEventListener('change', () => {
+  updateFileExtension();
+  astAnalysis = null;
+  if (activeView === 'ast') renderResults();
+});
+dialectSelect.addEventListener('change', () => {
+  astAnalysis = null;
+  if (activeView === 'ast') renderResults();
+});
 scanButton.addEventListener('click', doScan);
+document.querySelector<HTMLButtonElement>('#findings-tab')!.addEventListener('click', () => {
+  activeView = 'findings';
+  renderResults();
+});
+document.querySelector<HTMLButtonElement>('#ast-tab')!.addEventListener('click', () => {
+  activeView = 'ast';
+  astAnalysis = null;
+  renderResults();
+});
 document.querySelector<HTMLButtonElement>('#sample-btn')!.addEventListener('click', () => {
   textarea.value = sample;
   languageSelect.value = 'JavaScript';
   updateFileExtension();
   findings = [];
+  astAnalysis = null;
+  activeView = 'findings';
   results.innerHTML = '<div class="stale-state"><span>↻</span><p>範例已載入。開始檢查以檢視結果。</p></div>';
   document.querySelector<HTMLParagraphElement>('#result-subtitle')!.textContent = '範例程式碼已載入';
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.setAttribute('aria-selected', 'true');
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.classList.add('active');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.setAttribute('aria-selected', 'false');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.classList.remove('active');
   exportButton.disabled = true;
   updateEditor();
 });
 document.querySelector<HTMLButtonElement>('#clear-btn')!.addEventListener('click', () => {
   textarea.value = '';
   findings = [];
+  astAnalysis = null;
   activeFilter = 'all';
+  activeView = 'findings';
   document.querySelector<HTMLParagraphElement>('#result-subtitle')!.textContent = '等待程式碼分析';
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.setAttribute('aria-selected', 'true');
+  document.querySelector<HTMLButtonElement>('#findings-tab')!.classList.add('active');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.setAttribute('aria-selected', 'false');
+  document.querySelector<HTMLButtonElement>('#ast-tab')!.classList.remove('active');
   results.innerHTML = '<div class="empty-state"><div class="empty-art"><span class="empty-ring ring-a"></span><span class="empty-ring ring-b"></span><span class="empty-shield">⌕</span></div><b>準備好開始檢查</b><p>貼上你的程式碼，SQLPuff 會在此整理可疑風險與修正方向。</p><span class="empty-caption">NO CODE LEAVES YOUR BROWSER</span></div>';
   exportButton.disabled = true;
   updateEditor();

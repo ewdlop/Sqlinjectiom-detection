@@ -1,5 +1,26 @@
+import { parse } from 'acorn';
+
 export type Severity = 'critical' | 'high' | 'medium' | 'low';
 export type Confidence = '高' | '中' | '低';
+
+export interface AstNode {
+  type: string;
+  start?: number;
+  end?: number;
+  line?: number;
+  column?: number;
+  preview: string;
+  children: AstNode[];
+}
+
+export type AstAnalysis =
+  | { status: 'ready'; root: AstNode; nodeCount: number; truncated: boolean }
+  | { status: 'unsupported'; message: string }
+  | { status: 'error'; message: string; line?: number; column?: number };
+
+type SqlParserInstance = {
+  astify: (source: string, options: { database: string; parseOptions: { includeLocations: boolean } }) => unknown;
+};
 
 export interface Finding {
   id: string;
@@ -26,6 +47,193 @@ const sqlWords = /\b(?:SELECT|INSERT|UPDATE|DELETE|REPLACE|WHERE|FROM|JOIN|CREAT
 const querySinks = /(?:\b(?:query|execute|exec|raw|rawQuery|prepareStatement|queryRawUnsafe)\s*\(|\.\$queryRawUnsafe\s*\()/i;
 const dynamicSql = /(?:\+\s*(?:[A-Za-z_$({]|$)|\$\{[^}]+\}|%s|\.format\s*\(|%\s*\([^)]+\)s)/i;
 const requestInput = /\b(?:req|request)\.(?:body|query|params)\b|\b(?:request|input)\.(?:GET|POST|query_params|args)\b|\$_(?:GET|POST|REQUEST)\b/i;
+
+function isParserNode(value: unknown): value is Record<string, unknown> & { type: string; start: number; end: number } {
+  return typeof value === 'object' && value !== null
+    && typeof (value as { type?: unknown }).type === 'string'
+    && typeof (value as { start?: unknown }).start === 'number'
+    && typeof (value as { end?: unknown }).end === 'number';
+}
+
+export function parseJavaScriptAst(source: string, language: string): AstAnalysis {
+  if (language !== 'JavaScript') {
+    return { status: 'unsupported', message: `AST 樹目前僅支援 JavaScript；${language} 仍可使用原有靜態安全規則檢查。` };
+  }
+
+  if (!source.trim()) {
+    return { status: 'error', message: '請先輸入 JavaScript 程式碼。' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+  } catch (moduleError) {
+    try {
+      parsed = parse(source, { ecmaVersion: 'latest', sourceType: 'script', allowHashBang: true, allowReturnOutsideFunction: true });
+    } catch (scriptError) {
+      const error = scriptError instanceof Error
+        ? scriptError
+        : moduleError instanceof Error ? moduleError : new Error('無法解析此 JavaScript 片段。');
+      const location = (error as Error & { loc?: { line: number; column: number } }).loc;
+      return {
+        status: 'error',
+        message: error.message || '無法解析此 JavaScript 片段。請檢查語法後再試。',
+        ...(location ? { line: location.line, column: location.column + 1 } : {}),
+      };
+    }
+  }
+
+  const maxNodes = 1200;
+  const maxDepth = 18;
+  let nodeCount = 0;
+  let truncated = false;
+  const lineStarts = [0];
+  for (let i = 0; i < source.length; i++) if (source[i] === '\n') lineStarts.push(i + 1);
+
+  const locationOf = (offset: number) => {
+    let low = 0;
+    let high = lineStarts.length;
+    while (low + 1 < high) {
+      const mid = (low + high) >>> 1;
+      if (lineStarts[mid] <= offset) low = mid;
+      else high = mid;
+    }
+    return { line: low + 1, column: offset - lineStarts[low] + 1 };
+  };
+
+  const collect = (value: unknown, depth: number): AstNode | null => {
+    if (!isParserNode(value)) return null;
+    if (nodeCount >= maxNodes || depth > maxDepth) {
+      truncated = true;
+      return null;
+    }
+
+    nodeCount++;
+    const children: AstNode[] = [];
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'start' || key === 'end' || key === 'loc' || key === 'type') continue;
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          const parsedChild = collect(item, depth + 1);
+          if (parsedChild) children.push(parsedChild);
+        }
+      } else {
+        const parsedChild = collect(child, depth + 1);
+        if (parsedChild) children.push(parsedChild);
+      }
+    }
+
+    const location = locationOf(value.start);
+    const preview = source.slice(value.start, value.end).replace(/\s+/g, ' ').trim().slice(0, 96);
+    return { type: value.type, start: value.start, end: value.end, ...location, preview, children };
+  };
+
+  const root = collect(parsed, 0);
+  if (!root) return { status: 'error', message: '無法建立語法樹；程式碼可能超出解析器限制。' };
+  return { status: 'ready', root, nodeCount, truncated };
+}
+
+export async function parseSqlAst(source: string, dialect: string): Promise<AstAnalysis> {
+  if (!source.trim()) return { status: 'error', message: '請先輸入 SQL 程式碼。' };
+  const databaseByDialect: Record<string, string> = {
+    PostgreSQL: 'Postgresql',
+    MySQL: 'MySQL',
+    SQLite: 'SQLite',
+  };
+  const database = databaseByDialect[dialect];
+  if (!database) return { status: 'unsupported', message: `目前不支援 ${dialect} SQL 方言的 AST 解析。` };
+
+  let parsed: unknown;
+  try {
+    const parserModule = database === 'Postgresql'
+      ? await import('node-sql-parser/build/postgresql.js')
+      : database === 'MySQL'
+        ? await import('node-sql-parser/build/mysql.js')
+        : await import('node-sql-parser/build/sqlite.js');
+    const moduleInterop = parserModule as unknown as {
+      Parser?: new () => SqlParserInstance;
+      default?: { Parser?: new () => SqlParserInstance };
+    };
+    const Parser = moduleInterop.Parser ?? moduleInterop.default?.Parser;
+    if (!Parser) throw new Error(`無法載入 ${dialect} SQL parser。`);
+    parsed = new Parser().astify(source, { database, parseOptions: { includeLocations: true } });
+  } catch (error) {
+    const details = error as Error & {
+      location?: { start?: { line: number; column: number } };
+      loc?: { line: number; column: number };
+      hash?: { loc?: { start?: { line: number; column: number } } };
+    };
+    const location = details.location?.start ?? details.hash?.loc?.start ?? details.loc;
+    return {
+      status: 'error',
+      message: details.message || 'SQL 語法解析失敗，請檢查查詢內容與所選方言。',
+      ...(location ? { line: location.line, column: location.column } : {}),
+    };
+  }
+
+  const maxNodes = 1200;
+  const maxDepth = 18;
+  let nodeCount = 0;
+  let truncated = false;
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+  const nodeLabel = (key: string) => key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+
+  const build = (value: unknown, key: string, depth: number): AstNode | null => {
+    if (nodeCount >= maxNodes || depth > maxDepth) {
+      truncated = true;
+      return null;
+    }
+    if (Array.isArray(value)) {
+      const children = value.map((item, index) => build(item, `${nodeLabel(key)} ${index + 1}`, depth + 1)).filter((node): node is AstNode => node !== null);
+      if (!children.length) return null;
+      nodeCount++;
+      return { type: nodeLabel(key), preview: `${children.length} 項`, children };
+    }
+    if (!isObject(value)) return null;
+
+    const type = typeof value.type === 'string' ? value.type : nodeLabel(key);
+    const literalString = /(?:string|date|time|timestamp|hex|bit)_?/i.test(type);
+    const metadataKeys = new Set(['type', 'loc', 'start', 'end', 'comments', 'leadingComments', 'trailingComments']);
+    const scalarParts: string[] = [];
+    const children: AstNode[] = [];
+    for (const [childKey, child] of Object.entries(value)) {
+      if (metadataKeys.has(childKey) || child == null) continue;
+      if (Array.isArray(child) || isObject(child)) {
+        const parsedChild = build(child, childKey, depth + 1);
+        if (parsedChild) children.push(parsedChild);
+      } else if (['operator', 'table', 'column', 'db', 'schema', 'as', 'alias', 'join', 'keyword', 'name', 'value', 'flag', 'kind'].includes(childKey)) {
+        const safeValue = literalString && childKey === 'value' ? '[字串常值已隱去]' : String(child);
+        scalarParts.push(`${nodeLabel(childKey)}=${safeValue}`);
+      }
+    }
+
+    nodeCount++;
+    const location = value.loc as { start?: { offset?: number; line?: number; column?: number }; end?: { offset?: number } } | undefined;
+    const start = location?.start?.offset;
+    const end = location?.end?.offset;
+    const line = location?.start?.line;
+    const column = location?.start?.column;
+    return {
+      type,
+      ...(typeof start === 'number' ? { start } : {}),
+      ...(typeof end === 'number' ? { end } : {}),
+      ...(typeof line === 'number' ? { line } : {}),
+      ...(typeof column === 'number' ? { column } : {}),
+      preview: scalarParts.slice(0, 3).join(' · ').slice(0, 96),
+      children,
+    };
+  };
+
+  const root = build(parsed, 'SQL Statements', 0);
+  if (!root) return { status: 'error', message: '無法建立 SQL AST；語法樹可能超出顯示限制。' };
+  return { status: 'ready', root, nodeCount, truncated };
+}
+
+export async function parseSourceAst(source: string, language: string, dialect: string): Promise<AstAnalysis> {
+  if (language === 'JavaScript') return parseJavaScriptAst(source, language);
+  if (language === 'SQL') return parseSqlAst(source, dialect);
+  return { status: 'unsupported', message: `AST 樹目前支援 JavaScript 與 SQL；${language} 仍可使用原有靜態安全規則檢查。` };
+}
 
 function fixForSqlInjection(options: ScanOptions): string {
   const placeholder = options.dialect === 'MySQL' || options.dialect === 'SQLite' ? '?' : '$1';
