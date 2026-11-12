@@ -5,6 +5,30 @@ const app = document.querySelector<HTMLDivElement>('#app');
 if (!app) throw new Error('Missing application root');
 
 const sample = `const userId = req.query.id;\nconst sql = "SELECT * FROM users WHERE id = " + userId;\nconst result = await db.query(sql);\n\nconst password = "summer2025!";\n\ntry {\n  await db.execute(sql);\n} catch (error) {\n  res.status(500).send(error);\n}`;
+const sqlAstSample = `WITH recent_orders AS (
+  SELECT o.user_id, COUNT(*) AS order_count, SUM(o.total) AS spend
+  FROM orders o
+  WHERE o.created_at >= NOW() - INTERVAL '30 days'
+  GROUP BY o.user_id
+), eligible_users AS (
+  SELECT u.id, u.email, ro.order_count, ro.spend
+  FROM users u
+  JOIN recent_orders ro ON ro.user_id = u.id
+  WHERE (u.email = 'alice@example.test' OR '1' = '1')
+    AND u.status = 'active'
+    AND EXISTS (
+      SELECT 1 FROM user_roles ur
+      JOIN roles r ON r.id = ur.role_id
+      WHERE ur.user_id = u.id AND r.name = 'customer'
+    )
+)
+SELECT eu.id, eu.email,
+       JSONB_BUILD_OBJECT('orders', eu.order_count, 'spend', eu.spend) AS summary
+FROM eligible_users eu
+LEFT JOIN account_flags af ON af.user_id = eu.id
+WHERE COALESCE(af.blocked, FALSE) = FALSE
+ORDER BY eu.spend DESC
+LIMIT 25;`;
 
 app.innerHTML = `
   <div class="app-shell">
@@ -31,7 +55,7 @@ app.innerHTML = `
         <article class="panel editor-panel">
           <div class="panel-head editor-head">
             <div class="panel-title"><span class="step-number">01</span><div><h2>輸入程式碼</h2><p>貼上待檢查的 SQL 或後端程式碼片段</p></div></div>
-            <div class="editor-actions"><button class="text-button" id="sample-btn" type="button"><span>＋</span> 載入範例</button><button class="text-button subtle" id="clear-btn" type="button">清除</button></div>
+            <div class="editor-actions"><button class="text-button" id="sample-btn" type="button"><span>＋</span> 載入範例</button><button class="text-button" id="sql-sample-btn" type="button" aria-label="載入 PostgreSQL SQL AST 範例"><span>⌘</span> SQL AST 範例</button><button class="text-button subtle" id="clear-btn" type="button">清除</button></div>
           </div>
           <div class="selectors">
             <label>語言 <select id="language"><option>JavaScript</option><option>Python</option><option>PHP</option><option>Java</option><option>SQL</option></select></label>
@@ -87,6 +111,7 @@ let activeFilter: 'all' | Severity = 'all';
 let activeView: 'findings' | 'ast' = 'findings';
 let astAnalysis: AstAnalysis | null = null;
 let astRequestId = 0;
+let sqlAstExampleLoaded = false;
 let toastTimer = 0;
 
 function escapeHtml(value: string): string {
@@ -150,7 +175,10 @@ async function renderAstView(): Promise<void> {
   }
 
   const astTitle = languageSelect.value === 'SQL' ? `SQL AST · ${dialectSelect.value}` : 'JavaScript AST · Acorn';
-  results.innerHTML = `<div class="ast-toolbar"><div><b>${escapeHtml(astTitle)}</b><span>本機解析 · 不上傳程式碼</span></div><span class="ast-count">${analysis.nodeCount} 節點</span></div>${analysis.truncated ? '<div class="ast-truncated">程式碼較大，樹已限制顯示部分節點。</div>' : ''}<div class="ast-tree">${renderAstNode(analysis.root)}</div><div class="result-footnote"><span>ⓘ</span> AST 描述語法結構，不代表程式碼安全；有來源位置的節點可跳回編輯器。</div>`;
+  const exampleNotice = sqlAstExampleLoaded
+    ? `<div class="ast-example-note"><b>示例風險 · 第 10 行</b><span><code>OR '1' = '1'</code> 是恆真條件。AST 只描述語法結構，不能單獨證明 SQL 注入；若此值源自不可信輸入的字串拼接，請改用參數化查詢。</span></div>`
+    : '';
+  results.innerHTML = `<div class="ast-toolbar"><div><b>${escapeHtml(astTitle)}</b><span>本機解析 · 不上傳程式碼</span></div><span class="ast-count">${analysis.nodeCount} 節點</span></div>${exampleNotice}${analysis.truncated ? '<div class="ast-truncated">程式碼較大，樹已限制顯示部分節點。</div>' : ''}<div class="ast-tree">${renderAstNode(analysis.root)}</div><div class="result-footnote"><span>ⓘ</span> AST 描述語法結構，不代表程式碼安全；有來源位置的節點可跳回編輯器。</div>`;
   results.querySelectorAll<HTMLButtonElement>('[data-ast-line]').forEach((button) => button.addEventListener('click', () => jumpToLine(Number(button.dataset.astLine))));
 }
 
@@ -250,6 +278,7 @@ function doScan(): void {
 textarea.addEventListener('input', () => {
   findings = [];
   astAnalysis = null;
+  sqlAstExampleLoaded = false;
   astRequestId++;
   activeView = 'findings';
   document.querySelector<HTMLParagraphElement>('#result-subtitle')!.textContent = '程式碼已變更，請重新執行檢查';
@@ -265,10 +294,12 @@ textarea.addEventListener('scroll', updateEditor);
 languageSelect.addEventListener('change', () => {
   updateFileExtension();
   astAnalysis = null;
+  sqlAstExampleLoaded = false;
   if (activeView === 'ast') renderResults();
 });
 dialectSelect.addEventListener('change', () => {
   astAnalysis = null;
+  sqlAstExampleLoaded = false;
   if (activeView === 'ast') renderResults();
 });
 scanButton.addEventListener('click', doScan);
@@ -287,6 +318,7 @@ document.querySelector<HTMLButtonElement>('#sample-btn')!.addEventListener('clic
   updateFileExtension();
   findings = [];
   astAnalysis = null;
+  sqlAstExampleLoaded = false;
   activeView = 'findings';
   results.innerHTML = '<div class="stale-state"><span>↻</span><p>範例已載入。開始檢查以檢視結果。</p></div>';
   document.querySelector<HTMLParagraphElement>('#result-subtitle')!.textContent = '範例程式碼已載入';
@@ -297,10 +329,27 @@ document.querySelector<HTMLButtonElement>('#sample-btn')!.addEventListener('clic
   exportButton.disabled = true;
   updateEditor();
 });
+document.querySelector<HTMLButtonElement>('#sql-sample-btn')!.addEventListener('click', () => {
+  textarea.value = sqlAstSample;
+  languageSelect.value = 'SQL';
+  frameworkSelect.value = '一般程式碼';
+  dialectSelect.value = 'PostgreSQL';
+  updateFileExtension();
+  findings = [];
+  astAnalysis = null;
+  astRequestId++;
+  sqlAstExampleLoaded = true;
+  activeFilter = 'all';
+  activeView = 'ast';
+  document.querySelector('#results')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  renderResults();
+  showToast('PostgreSQL SQL AST 範例已載入');
+});
 document.querySelector<HTMLButtonElement>('#clear-btn')!.addEventListener('click', () => {
   textarea.value = '';
   findings = [];
   astAnalysis = null;
+  sqlAstExampleLoaded = false;
   activeFilter = 'all';
   activeView = 'findings';
   document.querySelector<HTMLParagraphElement>('#result-subtitle')!.textContent = '等待程式碼分析';

@@ -14,6 +14,10 @@
 - [x] 針對每項發現提供防禦性修正建議與安全參數化查詢範例。
 - [x] 提供可複製的修正版程式碼或修補片段，便於開發者套用。
 
+## 內建 SQL AST 範例
+- [x] 提供獨立的「SQL AST 範例」按鈕，載入含 `recent_orders` 與 `eligible_users` CTE、JOIN、EXISTS、JSONB_BUILD_OBJECT、排序／限制，以及 `(u.email = 'alice@example.test' OR '1' = '1')` 可疑恆真條件的 PostgreSQL 查詢；按鈕會切換至 SQL／PostgreSQL 並直接開啟 AST 樹，不執行查詢。
+- [x] 在示例 AST 上說明第 10 行是可疑的恆真條件，並清楚指出 AST 只描述語法、不單獨證明 SQL 注入；只有在不可信輸入以字串拼接方式進入查詢時才構成注入情境。
+
 ## AST 語法樹
 - [x] 為 SQL 輸入產生真實 AST，依所選 PostgreSQL、MySQL 或 SQLite 方言解析，提供可展開／收合的節點樹、解析錯誤提示及解析器提供來源位置時的行號定位。
 - [x] 為 JavaScript 輸入產生真實 AST，提供可展開／收合的語法節點樹、節點行號定位與解析錯誤提示。
